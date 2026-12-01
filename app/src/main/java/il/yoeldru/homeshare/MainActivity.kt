@@ -363,12 +363,19 @@ class MainActivity : Activity() {
 
     // ---------------- רשת ----------------
 
+    // נכתב/תוקן: 2026-12-01 23:20 — יצירת החיבור עברה לחוט רקע (NetworkOnMainThreadException)
     private fun openRoot() {
-        stack.clear()
-        try {
-            stack.add("ראשי" to Smb.root(conn))
-        } catch (e: Exception) { showError(e); return }
-        load()
+        stack.clear(); items = emptyList(); selected.clear()
+        busy = true; render()
+        val c = conn
+        io.execute {
+            try {
+                val root = Smb.root(c)
+                ui.post { busy = false; stack.clear(); stack.add("ראשי" to root); load() }
+            } catch (e: Exception) {
+                ui.post { busy = false; render(); showError(e) }
+            }
+        }
     }
 
     private fun load() {
