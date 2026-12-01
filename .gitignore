@@ -1,0 +1,8 @@
+# נכתב: 2026-12-01 22:25 (שעון ישראל)
+.gradle/
+build/
+app/build/
+local.properties
+*.jks
+*.keystore
+.idea/
