@@ -4,6 +4,8 @@ package il.yoeldru.homeshare
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageInstaller
@@ -28,6 +30,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
@@ -46,6 +49,7 @@ class MainActivity : Activity() {
     private var items: List<Item> = emptyList()
     private val selected = LinkedHashSet<String>()
     private val pendingShares = ArrayList<Uri>()
+    private val pendingTexts = ArrayList<String>() // קישורים/טקסט ששותפו לאפליקציה
     private var busy = false
     private var updateCode: Int? = null
 
@@ -94,7 +98,12 @@ class MainActivity : Activity() {
         when (i?.action) {
             Intent.ACTION_SEND -> {
                 val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                if (u != null) pendingShares.add(u) else toast("אפשר לשתף לכאן רק קבצים")
+                val t = i.getStringExtra(Intent.EXTRA_TEXT)
+                when {
+                    u != null -> pendingShares.add(u)
+                    !t.isNullOrBlank() -> pendingTexts.add(t)
+                    else -> toast("לא התקבל תוכן לשמירה")
+                }
             }
             Intent.ACTION_SEND_MULTIPLE ->
                 i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { pendingShares.addAll(it) }
@@ -195,13 +204,14 @@ class MainActivity : Activity() {
         shareBanner.addView(shareText)
         val sbRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
         sbRow.addView(button("⬆️ העלה לכאן", true) { uploadPendingHere() })
-        sbRow.addView(button("ביטול") { pendingShares.clear(); updateBanner() })
+        sbRow.addView(button("ביטול") { pendingShares.clear(); pendingTexts.clear(); updateBanner() })
         shareBanner.addView(sbRow)
         root.addView(shareBanner)
 
         // כפתורי פעולה
         tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(10), dp(12), dp(6)) }
         tools.addView(button("⬆️ העלאת קבצים", true) { pickUpload() })
+        tools.addView(button("🔗 הדבקת קישור") { pasteLink() })
         tools.addView(button("➕ תיקייה חדשה") { newFolder() })
         tools.addView(button("☑️ הכול") { selectAll() })
         root.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(tools) })
@@ -341,8 +351,13 @@ class MainActivity : Activity() {
 
     private fun updateBanner() {
         if (!::shareBanner.isInitialized) return
-        shareBanner.visibility = if (pendingShares.isEmpty()) View.GONE else View.VISIBLE
-        shareText.text = "📥 ${pendingShares.size} קבצים מחכים להעלאה.\nהיכנסו לתיקייה הרצויה ולחצו \"העלה לכאן\"."
+        val files = pendingShares.size; val texts = pendingTexts.size
+        shareBanner.visibility = if (files + texts == 0) View.GONE else View.VISIBLE
+        val what = listOfNotNull(
+            if (files > 0) "$files קבצים" else null,
+            if (texts > 0) "$texts קישורים/טקסטים" else null
+        ).joinToString(" ו-")
+        shareText.text = "📥 $what מחכים לשמירה.\nהיכנסו לתיקייה הרצויה ולחצו \"העלה לכאן\"."
     }
 
     private fun onItemClick(it: Item) {
@@ -435,8 +450,9 @@ class MainActivity : Activity() {
     private fun uploadPendingHere() {
         if (stack.isEmpty() || isShareList()) { toast("קודם היכנסו לתיקייה"); return }
         val uris = ArrayList(pendingShares)
-        pendingShares.clear(); updateBanner()
-        upload(uris)
+        val texts = pendingTexts.map { it to "" }
+        pendingShares.clear(); pendingTexts.clear(); updateBanner()
+        upload(uris, texts)
     }
 
     private fun displayName(u: Uri): Pair<String, Long> {
@@ -454,8 +470,8 @@ class MainActivity : Activity() {
         return name to len
     }
 
-    private fun upload(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    private fun upload(uris: List<Uri>, texts: List<Pair<String, String>> = emptyList()) {
+        if (uris.isEmpty() && texts.isEmpty()) return
         val dir = stack.last().second
         task("מעלה…") { report ->
             var ok = 0; var fail = 0
@@ -474,13 +490,105 @@ class MainActivity : Activity() {
                     ok++
                 } catch (e: Exception) { fail++ }
             }
-            if (fail == 0) "✅ הועלו $ok קבצים" else "הועלו $ok, נכשלו $fail"
+            texts.forEach { (text, customName) ->
+                try {
+                    val (name, bytes) = textFile(text, customName)
+                    report("שומר: $name", 100)
+                    Smb.openOut(Smb.uniqueChild(dir, name)).use { it.write(bytes) }
+                    ok++
+                } catch (e: Exception) { fail++ }
+            }
+            if (fail == 0) "✅ נשמרו $ok פריטים" else "נשמרו $ok, נכשלו $fail"
         }
     }
 
     // ---------------- פתיחה והורדה ----------------
 
+    // ---------------- קישורים וטקסט — נוסף 2026-12-06 01:35 ----------------
+
+    private val urlRegex = Regex("https?://\\S+")
+
+    /** קישור בודד ← קובץ .url (נפתח בלחיצה כפולה בווינדוס); כל טקסט אחר ← .txt */
+    private fun textFile(text: String, customName: String): Pair<String, ByteArray> {
+        val t = text.trim()
+        val url = urlRegex.find(t)?.value
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.US).format(Date())
+        val clean = customName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_").trimStart('.')
+        return if (url != null && t == url) {
+            val host = runCatching { Uri.parse(url).host?.removePrefix("www.") }.getOrNull() ?: "קישור"
+            val name = if (clean.isNotEmpty()) "$clean.url" else "קישור - $host - $stamp.url"
+            name to "[InternetShortcut]\r\nURL=$url\r\n".toByteArray()
+        } else {
+            val name = if (clean.isNotEmpty()) "$clean.txt" else "טקסט - $stamp.txt"
+            name to ("\uFEFF" + t.replace("\r\n", "\n").replace("\n", "\r\n")).toByteArray()
+        }
+    }
+
+    private fun pasteLink() {
+        if (stack.isEmpty() || isShareList()) { toast("קודם היכנסו לתיקייה"); return }
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = try {
+            cm.primaryClip?.takeIf { c -> c.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        } catch (e: Exception) { "" }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+        }
+        box.addView(TextView(this).apply { text = "הדביקו קישור או טקסט:"; textSize = 13f })
+        val body = EditText(this).apply {
+            setText(clip); minLines = 3; maxLines = 8; gravity = Gravity.TOP or Gravity.START
+            textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        box.addView(body)
+        box.addView(TextView(this).apply { text = "שם הקובץ (לא חובה):"; textSize = 13f; setPadding(0, dp(10), 0, 0) })
+        val nameEt = EditText(this).apply { setSingleLine(); hint = "למשל: מתכון עוגה" }
+        box.addView(nameEt)
+        AlertDialog.Builder(this).setTitle("🔗 שמירת קישור בתיקייה")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("שמירה") { _, _ ->
+                val text = body.text.toString()
+                if (text.isBlank()) toast("אין מה לשמור") else upload(emptyList(), listOf(text to nameEt.text.toString()))
+            }
+            .setNegativeButton("ביטול", null).show()
+    }
+
+    private fun copyText(s: String) {
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("קישור", s))
+        toast("הועתק ✅")
+    }
+
+    /** קובץ .url / .txt נפתח בתוך האפליקציה: פתיחת הקישור או העתקה */
+    private fun showTextFile(item: Item) {
+        task("פותח ${item.name}…") { _ ->
+            val raw = Smb.openIn(item.file).use { s -> s.readBytes() }.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+            val isUrlFile = item.name.endsWith(".url", true)
+            val url = if (isUrlFile) Regex("(?m)^URL=(.+)$").find(raw)?.groupValues?.get(1)?.trim()
+                      else urlRegex.find(raw)?.value
+            val shown = if (isUrlFile && url != null) url else raw
+            ui.post {
+                val tv = TextView(this).apply {
+                    text = shown; textSize = 16f; setTextIsSelectable(true)
+                    setPadding(dp(22), dp(10), dp(22), dp(6))
+                    textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
+                }
+                val b = AlertDialog.Builder(this).setTitle(item.name)
+                    .setView(ScrollView(this).apply { addView(tv) })
+                    .setNeutralButton("העתקה") { _, _ -> copyText(url ?: shown) }
+                    .setNegativeButton("סגירה", null)
+                if (url != null) b.setPositiveButton("🔗 פתיחה") { _, _ ->
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    catch (e: Exception) { toast("לא ניתן לפתוח את הקישור") }
+                }
+                b.show()
+            }
+            null
+        }
+    }
+
     private fun openFile(it: Item) {
+        val ext = it.name.substringAfterLast('.', "").lowercase()
+        if ((ext == "url" || ext == "txt") && it.size < 300_000) { showTextFile(it); return }
         task("פותח ${it.name}…") { report ->
             val dir = File(cacheDir, "open").apply { mkdirs() }
             dir.listFiles()?.forEach { f -> if (System.currentTimeMillis() - f.lastModified() > 3600_000) f.delete() }
