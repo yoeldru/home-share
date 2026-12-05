@@ -121,6 +121,45 @@ class MainActivity : Activity() {
         updateBanner()
     }
 
+    // ---------------- רענון אוטומטי — נוסף 2026-12-06 01:50 ----------------
+    // כל 5 שניות בודקים אם התיקייה השתנתה (קובץ נמחק/נוסף במכשיר אחר) ומעדכנים את הרשימה
+
+    private var polling = false
+    private val poller = object : Runnable {
+        override fun run() { pollOnce(); ui.postDelayed(this, 5000) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ui.removeCallbacks(poller); ui.postDelayed(poller, 5000)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(poller)
+    }
+
+    private fun sig(l: List<Item>) = l.joinToString("|") { x -> "${x.name}:${x.size}:${x.mtime}" }
+
+    private fun pollOnce() {
+        if (busy || polling || stack.isEmpty()) return
+        val dir = stack.last().second
+        val depth = stack.size
+        val shareList = isShareList()
+        polling = true
+        io.execute {
+            val res = try { Smb.list(dir, shareList) } catch (e: Exception) { null }
+            ui.post {
+                polling = false
+                if (res != null && !busy && stack.size == depth && stack.lastOrNull()?.second === dir && sig(res) != sig(items)) {
+                    items = res
+                    selected.retainAll(res.map { x -> x.name }.toSet())
+                    render()
+                }
+            }
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
@@ -526,17 +565,13 @@ class MainActivity : Activity() {
 
     private fun pasteLink() {
         if (stack.isEmpty() || isShareList()) { toast("קודם היכנסו לתיקייה"); return }
-        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = try {
-            cm.primaryClip?.takeIf { c -> c.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
-        } catch (e: Exception) { "" }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
         box.addView(TextView(this).apply { text = "הדביקו קישור או טקסט:"; textSize = 13f })
         val body = EditText(this).apply {
-            setText(clip); minLines = 3; maxLines = 8; gravity = Gravity.TOP or Gravity.START
+            hint = "הדבק קישור"; minLines = 3; maxLines = 8; gravity = Gravity.TOP or Gravity.START
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
         }
